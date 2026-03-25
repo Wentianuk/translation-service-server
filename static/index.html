@@ -246,6 +246,23 @@
     </div>
   </div>
 
+  <!-- Producer controls (laptop采音) -->
+  <div id="producer-bar" style="display:none; padding: 10px 20px; border-bottom: 1px solid var(--border); background: var(--surface);">
+    <div style="display:flex; align-items:center; justify-content:space-between; gap:12px;">
+      <div style="color: var(--text-secondary); font-size: 13px; letter-spacing: 0.02em;">
+        笔记本采音：<span id="producer-status">未开始</span>
+      </div>
+      <div style="display:flex; gap:10px; align-items:center;">
+        <button id="producer-start" style="height:36px; padding:0 14px; background: var(--accent); border: 0; border-radius: 8px; color: #0b0b14; font-weight: 700; cursor:pointer;">
+          开始采音
+        </button>
+        <button id="producer-stop" style="height:36px; padding:0 14px; background: transparent; border: 1px solid var(--border); border-radius: 8px; color: var(--text-main); cursor:pointer; display:none;">
+          停止
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- Flowing subtitle stream -->
   <div id="subtitle-stream">
     <div id="subtitle-body">
@@ -284,6 +301,8 @@
 <script>
   // ── Projector mode ──────────────────────────────────────────────────────────
   const params = new URLSearchParams(location.search);
+  const role = params.get("role"); // "producer" for laptop mic capture
+  const sessionId = params.get("session") || "default";
   if (params.get("mode") === "projector") {
     document.body.classList.add("projector");
   }
@@ -302,6 +321,16 @@
   const qrUrl          = document.getElementById("qr-url");
   const ttsHint        = document.getElementById("tts-hint");
   const ttsBtn         = document.getElementById("tts-btn");
+
+  // Producer UI (laptop)
+  const producerBar = document.getElementById("producer-bar");
+  const producerStatusEl = document.getElementById("producer-status");
+  const producerStartBtn = document.getElementById("producer-start");
+  const producerStopBtn = document.getElementById("producer-stop");
+
+  if (role === "producer" && producerBar) {
+    producerBar.style.display = "block";
+  }
 
   const MAX_LINES = 60;
   const ttsEnabledByParam = params.get("tts") === "1" && !document.body.classList.contains("projector");
@@ -366,7 +395,8 @@
   let ws, reconnectTimer;
 
   function connect() {
-    ws = new WebSocket(`ws://${location.host}/ws`);
+    const scheme = location.protocol === "https:" ? "wss" : "ws";
+    ws = new WebSocket(`${scheme}://${location.host}/ws`);
 
     ws.onopen = () => {
       dot.className = "connected";
@@ -378,6 +408,7 @@
       statusText.textContent = "已断开，重连中…";
       clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(connect, 2000);
+      if (role === "producer") stopProducer();
     };
 
     ws.onerror = () => {
@@ -395,6 +426,122 @@
         updateSubtitle(msg.sid, msg.original, msg.translated);
       }
     };
+  }
+
+  // ── Audio capture (browser -> server) ──────────────────────────────────────
+  let micStream = null;
+  let mediaRecorder = null;
+  const recorderTimesliceMs = 250; // 低延迟：每 250ms 发一次 chunk
+
+  function selectRecorderMimeType() {
+    const candidates = [
+      "audio/webm;codecs=opus",
+      "audio/webm",
+      "audio/ogg;codecs=opus",
+      "audio/ogg",
+    ];
+    for (const t of candidates) {
+      if (window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t)) return t;
+    }
+    return "";
+  }
+
+  function waitWsOpen() {
+    if (!ws) return Promise.reject(new Error("ws 未初始化"));
+    if (ws.readyState === WebSocket.OPEN) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const t0 = Date.now();
+      const timer = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          clearInterval(timer);
+          resolve();
+        } else if (Date.now() - t0 > 10000) {
+          clearInterval(timer);
+          reject(new Error("ws 等待超时"));
+        }
+      }, 100);
+    });
+  }
+
+  async function startProducer() {
+    if (role !== "producer") return;
+    if (mediaRecorder && mediaRecorder.state === "recording") return;
+    if (!producerStatusEl || !producerStartBtn || !producerStopBtn) return;
+
+    producerStartBtn.disabled = true;
+    producerStatusEl.textContent = "请求麦克风中…";
+
+    try {
+      await waitWsOpen();
+
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+
+      const mimeType = selectRecorderMimeType();
+      const opts = mimeType ? { mimeType } : {};
+      mediaRecorder = new MediaRecorder(micStream, opts);
+
+      // 初始化：让 server 知道本连接的音频 chunk 是什么容器格式
+      ws.send(JSON.stringify({
+        type: "audio-init",
+        role: "producer",
+        session: sessionId,
+        mimeType: mediaRecorder.mimeType || mimeType || "",
+        timesliceMs: recorderTimesliceMs,
+      }));
+
+      mediaRecorder.ondataavailable = async (e) => {
+        if (!e.data || !e.data.size) return;
+        try {
+          if (!ws || ws.readyState !== WebSocket.OPEN) return;
+          const buf = await e.data.arrayBuffer();
+          ws.send(buf); // binary chunk
+        } catch (err) {
+          console.warn("audio chunk send failed", err);
+        }
+      };
+
+      mediaRecorder.onerror = (e) => {
+        console.warn("MediaRecorder error", e);
+      };
+
+      mediaRecorder.start(recorderTimesliceMs);
+
+      producerStatusEl.textContent = "采音中…";
+      producerStartBtn.style.display = "none";
+      producerStopBtn.style.display = "block";
+    } catch (e) {
+      console.warn(e);
+      producerStatusEl.textContent = "采音失败（请检查麦克风权限）";
+      producerStartBtn.disabled = false;
+    }
+  }
+
+  function stopProducer() {
+    if (role !== "producer") return;
+    if (mediaRecorder) {
+      try {
+        if (mediaRecorder.state !== "inactive") mediaRecorder.stop();
+      } catch (_) {}
+    }
+    if (micStream) micStream.getTracks().forEach(t => t.stop());
+    micStream = null;
+    mediaRecorder = null;
+
+    producerStatusEl && (producerStatusEl.textContent = "已停止");
+    producerStartBtn && (producerStartBtn.disabled = false);
+    producerStartBtn && (producerStartBtn.style.display = "inline-block");
+    producerStopBtn && (producerStopBtn.style.display = "none");
+  }
+
+  if (role === "producer") {
+    producerStartBtn && producerStartBtn.addEventListener("click", startProducer);
+    producerStopBtn && producerStopBtn.addEventListener("click", stopProducer);
   }
 
   // ── Subtitle update ──────────────────────────────────────────────────────────
